@@ -1,0 +1,29 @@
+cat > .gitignore <<'EOF'
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 实验结果和日志
+results/
+logs/
+
+# 模型权重及数据文件
+*.pt
+*.pth
+*.ckpt
+*.mat
+*.npy
+*.npz
+
+# 虚拟环境和敏感文件
+.venv/
+venv/
+.env
+.env.*
+*.pem
+*.key
+
+# 编辑器配置
+.vscode/
+.idea/
+EOF

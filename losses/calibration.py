@@ -1,0 +1,136 @@
+import torch
+import torch.nn.functional as F
+
+
+def cvec_loss(model, outputs, labels,
+              label_mask, view_mask, eta, gamma):
+    """反事实视图缺失证据校准损失。"""
+
+    if eta is None or eta < 0:
+        raise ValueError("请配置合法的 CVEC 差异阈值 eta")
+
+    if gamma is None or not 0 < gamma < 1:
+        raise ValueError("请配置合法的 CVEC 排序间隔 gamma")
+
+    # 获取原始编码结果和证据预测
+    stats = outputs["stats"]
+    evidence = outputs["evidence"]
+
+    mu = stats["mu"]
+    logvar = stats["logvar"]
+
+    # 原始方向预测与证据不足程度
+    pi_a = evidence["pi"]
+    u_a = evidence["u"].squeeze(-1)
+
+    num_views = view_mask.shape[1]
+    num_classes = pi_a.shape[1]
+
+    # 只有真实标签且至少两个可见视图才能参与
+    eligible = (
+        label_mask.bool()
+        & (view_mask.sum(dim=1) >= 2)
+    )
+
+    loss_sum = mu.new_zeros(())
+
+    candidate_count = 0
+    valid_count = 0
+    positive_count = 0
+    negative_count = 0
+    satisfied_count = 0
+
+    # 逐一遮蔽各个可见视图
+    for v in range(num_views):
+
+        # 选取当前可以遮蔽视图 v 的样本
+        valid = eligible & view_mask[:, v]
+
+        count = int(valid.sum().item())
+
+        if count == 0:
+            continue
+
+        candidate_count += count
+
+        # 构建遮蔽后的掩码
+        masked_view = view_mask[valid].clone()
+        masked_view[:, v] = False
+
+        # 复用原始编码参数，只重新融合和分类
+        masked_output = model.predict_from_stats(
+            mu[valid],
+            logvar[valid],
+            masked_view
+        )
+
+        # 遮蔽后的方向预测与证据不足程度
+        pi_b = masked_output["evidence"]["pi"]
+
+        u_b = masked_output["evidence"]["u"].squeeze(-1)
+
+        # 原始状态对应的方向预测和证据不足程度
+        original_pi = pi_a[valid]
+        original_u = u_a[valid]
+
+        # 真实标签转换为 one-hot
+        y = F.one_hot(
+            labels[valid],
+            num_classes=num_classes
+        ).to(pi_b.dtype)
+
+        # 计算遮蔽前后的方向平方误差
+        error_a = (original_pi - y).square().sum(dim=-1)
+        error_b = (pi_b - y).square().sum(dim=-1)
+
+        # 分类质量差异，并阻断目标端梯度
+        delta = (error_b - error_a).detach()
+
+        # 排除分类质量变化不明显的比较对
+        active = delta.abs() > eta
+
+        active_count = int(active.sum().item())
+
+        if active_count == 0:
+            continue
+
+        # 实际证据不足程度的排序差值
+        gap = (
+            delta[active].sign()
+            * (u_b[active] - original_u[active])
+        )
+
+        # 排序间隔损失
+        pair_loss = F.relu(gamma - gap)
+
+        loss_sum = loss_sum + pair_loss.sum()
+
+        # 更新统计信息
+        valid_count += active_count
+
+        positive_count += int(
+            (delta[active] > 0).sum().item()
+        )
+
+        negative_count += int(
+            (delta[active] < 0).sum().item()
+        )
+
+        satisfied_count += int(
+            (gap.detach() >= gamma).sum().item()
+        )
+
+    # 对所有有效比较对取平均
+    if valid_count == 0:
+        loss = mu.new_zeros(())
+    else:
+        loss = loss_sum / valid_count
+
+    return {
+        "loss": loss,
+        "candidate_count": candidate_count,
+        "valid_count": valid_count,
+        "positive_count": positive_count,
+        "negative_count": negative_count,
+        "satisfied_count": satisfied_count
+    }
