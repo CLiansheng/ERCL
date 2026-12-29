@@ -5,7 +5,10 @@ import torch
 from dataclasses import replace
 from torch.utils.data import DataLoader
 
-from config import cfg
+from config import cfg, make_config
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from scipy.io import savemat
 from datasets.batch import MultiViewDataset
 from datasets.cub import build_cub_datasets
 
@@ -24,10 +27,10 @@ from prototypes import refresh_prototypes, semantic_predict
 from train import train_one_epoch, move_batch, set_seed
 
 
-def test_cub_data():
+def test_cub_data(data_cfg):
     """检查真实 CUB 数据的划分和缺失掩码。"""
 
-    datasets, indices, masks = build_cub_datasets(cfg)
+    datasets, indices, masks = build_cub_datasets(data_cfg)
 
     expected_sizes = {
         "train": 420,
@@ -570,7 +573,19 @@ def main():
     print(f"测试设备: {device}")
 
     # 测试真实数据加载
-    test_cub_data()
+    legacy_cfg = make_config("legacy")
+    if legacy_cfg.data_path.is_file():
+        test_cub_data(legacy_cfg)
+    else:
+        print("[SKIP] 真实 CUB 文件不存在；以下使用同形状人工 MAT 检查数据读取/划分")
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "synthetic_cub.mat"
+            rng = np.random.default_rng(12)
+            cells = np.empty((1, 2), dtype=object)
+            for v, dim in enumerate(legacy_cfg.input_dims):
+                cells[0, v] = rng.normal(size=(dim, 600)).astype(np.float32)
+            savemat(path, {"X": cells, "gt": np.repeat(np.arange(1, 11), 60)})
+            test_cub_data(replace(legacy_cfg, data_path=path))
 
     # 测试不同视图数量
     for num_views in (2, 3, 6):

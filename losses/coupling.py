@@ -74,14 +74,15 @@ def select_pseudo_labels(
         "agreement": agreement
     }
 
-def pseudo_label_loss(evidence, pseudo, eps=1e-8):
+def pseudo_label_loss(evidence, pseudo, eps=1e-8, return_weight=False):
     """利用可靠软伪标签监督方向分类分支。"""
 
     # 获取通过筛选的样本
     accepted = pseudo["accepted"]
 
     if not accepted.any():
-        return evidence["pi"].new_zeros(())
+        zero = evidence["pi"].new_zeros(())
+        return (zero, 0.0) if return_weight else zero
 
     # 软伪标签与可靠性权重
     q = pseudo["q"][accepted]
@@ -94,11 +95,12 @@ def pseudo_label_loss(evidence, pseudo, eps=1e-8):
     ce = -(q * log_pi).sum(dim=-1)
 
     # 根据可靠性进行加权平均
-    return (r * ce).sum() / (r.sum() + eps)    
+    loss = (r * ce).sum() / (r.sum() + eps)
+    return (loss, r.sum().detach().item()) if return_weight else loss    
 
 def semantic_loss(
     semantic, pseudo,
-    labels, label_mask, eps=1e-8
+    labels, label_mask, eps=1e-8, return_weight=False
 ):
     """利用真实标签和软伪标签优化语义表征。"""
 
@@ -166,7 +168,8 @@ def semantic_loss(
     )
 
     if not valid.any():
-        return h.new_zeros(())
+        zero = h.new_zeros(())
+        return (zero, 0.0) if return_weight else zero
 
     # 计算语义交叉熵
     ce = -(
@@ -176,10 +179,11 @@ def semantic_loss(
     valid_weights = weights[valid]
 
     # 加权平均
-    return (
+    loss = (
         (valid_weights * ce).sum()
         / (valid_weights.sum() + eps)
     )
+    return (loss, valid_weights.sum().detach().item()) if return_weight else loss
 
 def build_known_classes(labels, label_mask, pseudo=None):
     """构建 SAC 使用的已知类别信息。"""
@@ -210,18 +214,18 @@ def coupling_loss(
 ):
     """计算 EPRC 耦合学习损失。"""
 
-    loss_pseudo = pseudo_label_loss(
+    loss_pseudo, pseudo_weight = pseudo_label_loss(
         evidence,
         pseudo,
-        cfg.eps
+        cfg.eps, return_weight=True
     )
 
-    loss_sem = semantic_loss(
+    loss_sem, sem_weight = semantic_loss(
         semantic,
         pseudo,
         labels,
         label_mask,
-        cfg.eps
+        cfg.eps, return_weight=True
     )
 
     total = (
@@ -233,6 +237,8 @@ def coupling_loss(
         "total": total,
         "pseudo": loss_pseudo,
         "sem": loss_sem,
+        "pseudo_weight": pseudo_weight,
+        "sem_weight": sem_weight,
         "num_pseudo": int(
             pseudo["accepted"].sum().item()
         )

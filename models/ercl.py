@@ -22,7 +22,9 @@ class ERCL(nn.Module):
             input_dims=cfg.input_dims,
             hidden_dim=cfg.hidden_dim,
             latent_dim=cfg.latent_dim,
-            dropout=cfg.dropout
+            dropout=cfg.dropout,
+            output_dropout=cfg.output_dropout,
+            logvar_bounds=cfg.logvar_bounds
         )
 
         # 多视图专属解码器
@@ -30,7 +32,8 @@ class ERCL(nn.Module):
             input_dims=cfg.input_dims,
             hidden_dim=cfg.hidden_dim,
             latent_dim=cfg.latent_dim,
-            dropout=cfg.dropout
+            dropout=cfg.dropout,
+            activation=cfg.decoder_activation
         )
 
         # RAPF 自适应概率融合

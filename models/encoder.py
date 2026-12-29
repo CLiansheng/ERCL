@@ -6,9 +6,11 @@ class VariationalEncoder(nn.Module):
     """单个视图的变分编码器。"""
 
     def __init__(self, input_dim, hidden_dim,
-                 latent_dim, dropout):
+                 latent_dim, dropout, output_dropout=0.0, logvar_bounds=(-10.0, 10.0)):
 
         super().__init__()
+
+        self.logvar_bounds = logvar_bounds
 
         # 特征映射网络
         self.backbone = nn.Sequential(
@@ -21,13 +23,13 @@ class VariationalEncoder(nn.Module):
         # 均值预测分支
         self.mu_head = nn.Sequential(
             nn.Linear(hidden_dim, latent_dim),
-            nn.Dropout(dropout)
+            nn.Dropout(output_dropout)
         )
 
         # 对数方差预测分支
         self.logvar_head = nn.Sequential(
             nn.Linear(hidden_dim, latent_dim),
-            nn.Dropout(dropout)
+            nn.Dropout(output_dropout)
         )
 
     def forward(self, x):
@@ -36,6 +38,9 @@ class VariationalEncoder(nn.Module):
 
         mu = self.mu_head(h)
         logvar = self.logvar_head(h)
+        # 在生成参数处统一限制极端 logvar，三条损失分支共享同一个值
+        if self.logvar_bounds is not None:
+            logvar = logvar.clamp(*self.logvar_bounds)
 
         return mu, logvar
 
@@ -60,7 +65,7 @@ class MultiViewEncoder(nn.Module):
     """支持任意预定义视图数量的编码器。"""
 
     def __init__(self, input_dims, hidden_dim,
-                 latent_dim, dropout):
+                 latent_dim, dropout, output_dropout=0.0, logvar_bounds=(-10.0, 10.0)):
 
         super().__init__()
 
@@ -73,7 +78,9 @@ class MultiViewEncoder(nn.Module):
                 input_dim,
                 hidden_dim,
                 latent_dim,
-                dropout
+                dropout,
+                output_dropout,
+                logvar_bounds
             )
             for input_dim in input_dims
         ])

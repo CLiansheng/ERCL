@@ -3,7 +3,7 @@ import torch.nn.functional as F
 
 
 def reconstruction_loss(
-    views, view_mask, z, decoder, eps=1e-8
+    views, view_mask, z, decoder, eps=1e-8, vectorized=True
 ):
     """计算通用多视图重建损失。"""
 
@@ -15,45 +15,34 @@ def reconstruction_loss(
     intra_count = 0
     cross_count = 0
 
-    # 遍历目标视图
+    # 同一目标视图的所有源视图拼接，一次解码，不改变有效路径和归一化公式
     for v in range(num_views):
-
-        # 遍历源视图
-        for t in range(num_views):
-
-            # 源视图和目标视图必须同时存在
-            valid = view_mask[:, v] & view_mask[:, t]
-
-            count = int(valid.sum().item())
-
-            if count == 0:
+        if vectorized:
+            valid_pairs = (view_mask & view_mask[:, v:v+1]).nonzero()
+            if valid_pairs.numel() == 0:
                 continue
-
-            # 使用源视图特征重建目标视图
-            reconstruction = decoder(
-                z[valid, t, :],
-                target_view=v
-            )
-
-            # 目标视图的真实特征
-            target = views[v][valid]
-
-            # 每个有效样本的特征维 MSE
-            error = (
-                reconstruction - target
-            ).square().mean(dim=-1)
-
-            if v == t:
-
-                # 视图内重建
-                intra_sum = intra_sum + error.sum()
-                intra_count += count
-
-            else:
-
-                # 跨视图重建
-                cross_sum = cross_sum + error.sum()
-                cross_count += count
+            rows, sources = valid_pairs.unbind(dim=1)
+            reconstruction = decoder(z[rows, sources], target_view=v)
+            error = (reconstruction - views[v][rows]).square().mean(dim=-1)
+            intra = sources == v
+            intra_sum = intra_sum + error[intra].sum()
+            cross_sum = cross_sum + error[~intra].sum()
+            intra_count += int(intra.sum().item())
+            cross_count += int((~intra).sum().item())
+        else:
+            # 历史计算路径用于严格对照
+            for t in range(num_views):
+                valid = view_mask[:, v] & view_mask[:, t]
+                count = int(valid.sum().item())
+                if not count:
+                    continue
+                error = (decoder(z[valid, t], target_view=v) - views[v][valid]).square().mean(dim=-1)
+                if v == t:
+                    intra_sum = intra_sum + error.sum()
+                    intra_count += count
+                else:
+                    cross_sum = cross_sum + error.sum()
+                    cross_count += count
 
     # 按照有效重建路径数量归一化
     intra_loss = intra_sum / (intra_count + eps)
@@ -197,7 +186,8 @@ def representation_loss(
         view_mask,
         stats["z"],
         decoder,
-        cfg.eps
+        cfg.eps,
+        vectorized=cfg.vectorized_pairs
     )
 
     gaussian_kl = gaussian_kl_loss(

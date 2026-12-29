@@ -11,6 +11,10 @@ from losses.coupling import (
 )
 from prototypes import refresh_prototypes, semantic_predict
 import argparse
+import os
+import hashlib
+import platform
+from pathlib import Path
 import json
 import math
 import random
@@ -21,10 +25,13 @@ from datetime import datetime
 from dataclasses import asdict, replace
 from uuid import uuid4
 
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
-from config import cfg
+from config import cfg, Config, make_config
 from datasets.cub import build_cub_datasets
+from datasets.batch import BalancedBatchSampler
+from datasets.mat_dataset import build_from_arrays, infer_config
+from datasets.registry import get_dataset
 from models.ercl import ERCL
 
 def move_batch(batch, device):
@@ -45,7 +52,8 @@ def train_one_epoch(
     optimizer,
     cfg,
     device,
-    epoch
+    epoch,
+    diagnostic_truth=None
 ):
     """完成一轮完整的 ERCL 训练。"""
 
@@ -63,6 +71,8 @@ def train_one_epoch(
         )
 
     meters = defaultdict(float)
+    denominators = defaultdict(float)
+    class_counts = torch.zeros(cfg.num_classes, dtype=torch.long)
 
     for batch in loader:
 
@@ -104,7 +114,8 @@ def train_one_epoch(
             label_mask,
             view_mask,
             eta=cfg.eta,
-            gamma=cfg.gamma
+            gamma=cfg.gamma,
+            vectorized=cfg.vectorized_pairs
         )
 
         # 4. 初始化 EPRC 相关损失
@@ -112,6 +123,7 @@ def train_one_epoch(
         loss_pseudo = evidence["pi"].new_zeros(())
         loss_sem = evidence["pi"].new_zeros(())
         num_pseudo = 0
+        pseudo_weight = sem_weight = 0.0
 
         # 5. 预热结束后生成伪标签
         if semi_supervised:
@@ -145,6 +157,18 @@ def train_one_epoch(
             loss_pseudo = coupling["pseudo"]
             loss_sem = coupling["sem"]
             num_pseudo = coupling["num_pseudo"]
+            pseudo_weight, sem_weight = coupling["pseudo_weight"], coupling["sem_weight"]
+            with torch.no_grad():
+                accepted = pseudo["accepted"]
+                unlabeled = ~label_mask
+                meters["agreement_count"] += (pseudo["agreement"] & unlabeled).sum().item()
+                meters["reliability_sum"] += pseudo["r"][accepted].sum().item()
+                class_counts += torch.bincount(pseudo["pred"][accepted].cpu(), minlength=cfg.num_classes)
+                if diagnostic_truth is not None:
+                    # 仅在筛选和损失完成后统计，不参与梯度、阈值或模型选择
+                    truth = diagnostic_truth[sample_ids.detach().cpu()].to(device)
+                    meters["pseudo_correct"] += (pseudo["pred"][accepted] == truth[accepted]).sum().item()
+                    meters["pseudo_checked"] += num_pseudo
 
         # 6. 为 SAC 构建已知类别关系
         known_class = build_known_classes(
@@ -203,18 +227,32 @@ def train_one_epoch(
         # 10. 统一反向传播
         loss.backward()
 
-        # 检查梯度是否有限，不实际裁剪梯度
-        torch.nn.utils.clip_grad_norm_(
+        # 记录裁剪前范数；legacy 只检查有限性
+        grad_norm = torch.nn.utils.clip_grad_norm_(
             model.parameters(),
-            max_norm=float("inf"),
+            max_norm=cfg.grad_clip_norm if cfg.grad_clip_norm is not None else float("inf"),
             error_if_nonfinite=True
         )
 
         optimizer.step()
 
         # 11. 记录各项损失
+        weights = {
+            "total": batch_size, "intra": rep["intra_count"],
+            "cross": rep["cross_count"], "sac": rep["num_anchors"],
+            "gaussian_kl": view_mask.sum().item(), "edl": evi["labeled_count"],
+            "dkl": evi["labeled_count"], "cvec": cal["valid_count"],
+            "pseudo": pseudo_weight, "sem": sem_weight,
+        }
         for name, value in loss_items.items():
-            meters[name] += value.detach().item() * batch_size
+            weight = weights[name]
+            meters[name] += value.detach().item() * weight
+            denominators[name] += weight
+        meters["grad_norm_sum"] += grad_norm.item()
+        meters["max_grad_norm"] = max(meters["max_grad_norm"], grad_norm.item())
+        meters["batches"] += 1
+        meters["strength"] += evidence["S"].detach().sum().item()
+        meters["uncertainty"] += evidence["u"].detach().sum().item()
 
         # 记录样本数量与伪标签数量
         meters["num_samples"] += batch_size
@@ -241,7 +279,7 @@ def train_one_epoch(
         raise RuntimeError("训练集为空")
 
     result = {
-        name: meters[name] / n
+        name: meters[name] / denominators[name] if denominators[name] else 0.0
         for name in (
             "total", "intra", "cross", "sac",
             "gaussian_kl", "edl", "dkl",
@@ -274,6 +312,18 @@ def train_one_epoch(
         else None
     )
 
+    result.update({
+        "loss_denominators": dict(denominators),
+        "mean_grad_norm": meters["grad_norm_sum"] / meters["batches"],
+        "max_grad_norm": meters["max_grad_norm"],
+        "mean_S": meters["strength"] / n,
+        "mean_u": meters["uncertainty"] / n,
+        "agreement_rate": meters["agreement_count"] / max(meters["num_unlabeled"], 1) if semi_supervised else None,
+        "mean_pseudo_reliability": meters["reliability_sum"] / meters["num_pseudo"] if meters["num_pseudo"] else None,
+        "pseudo_accuracy_diagnostic": meters["pseudo_correct"] / meters["pseudo_checked"] if meters["pseudo_checked"] else None,
+        "pseudo_class_counts": class_counts.tolist(),
+        "prototype_counts": bank.counts.cpu().tolist() if bank is not None else None,
+    })
     return result
 
 
@@ -286,6 +336,8 @@ def evaluate(model, loader, device):
     correct = 0
     total = 0
     uncertainty_sum = 0.0
+    complete_correct = complete_total = 0
+    incomplete_correct = incomplete_total = 0
 
     for batch in loader:
 
@@ -310,6 +362,13 @@ def evaluate(model, loader, device):
         ).sum().item()
 
         total += valid.sum().item()
+        complete = batch["view_mask"].all(1) & valid
+        incomplete = ~batch["view_mask"].all(1) & valid
+        matches = predictions == batch["labels"]
+        complete_correct += (matches & complete).sum().item()
+        incomplete_correct += (matches & incomplete).sum().item()
+        complete_total += complete.sum().item()
+        incomplete_total += incomplete.sum().item()
 
         uncertainty_sum += (
             evidence["u"][valid].sum().item()
@@ -321,12 +380,18 @@ def evaluate(model, loader, device):
     return {
         "acc": correct / total,
         "mean_u": uncertainty_sum / total,
-        "num_samples": total
+        "num_samples": total,
+        "complete_acc": complete_correct / complete_total if complete_total else None,
+        "incomplete_acc": incomplete_correct / incomplete_total if incomplete_total else None,
+        "complete_count": complete_total, "incomplete_count": incomplete_total
     }
 
-def set_seed(seed):
+def set_seed(seed, strict=False):
     """设置随机种子，提高实验可复现性。"""
 
+    if strict:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    torch.use_deterministic_algorithms(strict)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -380,256 +445,274 @@ def check_config(cfg):
         raise ValueError("早停耐心必须大于 0")
 
 
+    if not (cfg.num_views >= 1 and cfg.num_classes >= 2 and all(d > 0 for d in cfg.input_dims)):
+        raise ValueError("输入维度或类别数错误")
+    if not math.isclose(cfg.train_ratio + cfg.val_ratio + cfg.test_ratio, 1.0) or min(
+            cfg.train_ratio, cfg.val_ratio, cfg.test_ratio) <= 0:
+        raise ValueError("划分比例必须为正且总和为 1")
+    for name in ("view_missing_rate", "label_missing_rate"):
+        if not 0 <= getattr(cfg, name) <= 1:
+            raise ValueError(f"{name} 必须在 [0,1]")
+    if cfg.view_missing_rate > 0 and not 1 <= cfg.missing_views_per_sample < cfg.num_views:
+        raise ValueError("缺失视图数量非法")
+    if min(cfg.batch_size, cfg.hidden_dim, cfg.latent_dim) <= 0 or cfg.num_workers < 0:
+        raise ValueError("批大小、网络维度或 worker 数非法")
+    if cfg.min_semi_epochs < 0 or not (0 <= cfg.dropout < 1 and 0 <= cfg.output_dropout < 1):
+        raise ValueError("训练参数非法")
+    if not math.isfinite(cfg.learning_rate) or cfg.learning_rate <= 0 or cfg.eps <= 0:
+        raise ValueError("学习率或 eps 非法")
+    if cfg.grad_clip_norm is not None and not (math.isfinite(cfg.grad_clip_norm) and cfg.grad_clip_norm > 0):
+        raise ValueError("梯度裁剪阈值非法")
+    if cfg.logvar_bounds is not None:
+        if len(cfg.logvar_bounds) != 2 or not all(map(math.isfinite, cfg.logvar_bounds)) or not -30 <= cfg.logvar_bounds[0] < cfg.logvar_bounds[1] <= 30:
+            raise ValueError("logvar 范围非法")
+    if cfg.dataset_name in ("", ".", "..") or any(x in cfg.dataset_name for x in "/\\"):
+        raise ValueError("数据集名称不能包含路径分隔符")
+
+
 def save_json(path, data):
-    """将实验信息保存为 JSON 文件。"""
-
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(
-            data,
-            f,
-            ensure_ascii=False,
-            indent=4,
-            default=str
-        )
+    """原子写入 JSON，避免 SSH 断开等情况下出现半截文件。"""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=4, default=str, allow_nan=False)
+    tmp.replace(path)
 
 
-def run_training(cfg, dataset_builder):
-    """执行一次完整的训练与验证实验。"""
+def _save_checkpoint(path, checkpoint):
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(checkpoint, tmp)
+    tmp.replace(path)
 
+
+def _file_hash(path):
+    if not Path(path).is_file():
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _config_dict(cfg):
+    return json.loads(json.dumps(asdict(cfg), default=str))
+
+
+def _rng_state(generators):
+    return {"python": random.getstate(), "numpy": np.random.get_state(),
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            "loaders": {k: g.get_state() for k, g in generators.items()}}
+
+
+def _restore_rng(state, generators):
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"].cpu())
+    if state["cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda"]])
+    for k, g in generators.items():
+        g.set_state(state["loaders"][k].cpu())
+
+
+def _check_arrays(path, arrays):
+    with np.load(path, allow_pickle=False) as previous:
+        if set(previous.files) != set(arrays) or any(not np.array_equal(previous[k], arrays[k]) for k in arrays):
+            raise ValueError(f"恢复失败：{path.name} 与原实验不一致")
+
+
+def run_training(cfg, dataset_builder, diagnostic_labels=None, resume_dir=None):
+    """训练与验证；测试集只保存划分，不参与任何模型选择。"""
     check_config(cfg)
-    set_seed(cfg.seed)
-
-    device = torch.device(
-        "cuda" if torch.cuda.is_available() else "cpu"
-    )
-
-    # 1. 构建数据集
+    seeds = cfg.seeds()
+    set_seed(seeds["train"], cfg.strict_deterministic)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     datasets, indices, masks = dataset_builder(cfg)
+    if not datasets["train"].label_mask.any():
+        raise ValueError("训练集没有真实标签，无法进行半监督分类")
+    truth = None
+    if diagnostic_labels is not None:
+        # 只保留训练集诊断所需的真值；不加入 Dataset。
+        raw = np.asarray(diagnostic_labels)
+        truth = torch.full((len(raw),), -1, dtype=torch.long)
+        truth[indices["train"]] = torch.as_tensor(raw[indices["train"]], dtype=torch.long)
+    stats = getattr(datasets["train"], "normalization_stats", None)
+    config_data = _config_dict(cfg)
+    data_hash = _file_hash(cfg.data_path)
+    if resume_dir is None:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_dir = Path(cfg.result_dir) / cfg.dataset_name / f"{timestamp}_seed{cfg.seed}_{uuid4().hex[:8]}"
+        run_dir.mkdir(parents=True, exist_ok=False)
+        save_json(run_dir / "config.json", config_data)
+        np.savez_compressed(run_dir / "indices.npz", **indices)
+        np.savez_compressed(run_dir / "masks.npz", **masks)
+        if stats is not None:
+            np.savez_compressed(run_dir / "normalization.npz", **stats)
+        save_json(run_dir / "runtime.json", {
+            "python": platform.python_version(), "torch": torch.__version__,
+            "numpy": np.__version__, "device": str(device), "data_sha256": data_hash,
+            "seeds": seeds, "diagnostic_truth": truth is not None,
+            "actual_per": {k: float((~masks[k+"_view"].all(1)).mean()) for k in indices},
+            "num_labeled": int(masks["train_label"].sum()),
+        })
+    else:
+        run_dir = Path(resume_dir).resolve()
+        saved_config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+        if config_data != saved_config:
+            raise ValueError("恢复训练要求使用相同配置")
+        runtime = json.loads((run_dir / "runtime.json").read_text(encoding="utf-8"))
+        if runtime["data_sha256"] != data_hash or runtime["device"] != str(device) or runtime["diagnostic_truth"] != (truth is not None):
+            raise ValueError("恢复训练的数据、设备类型或诊断设置不一致")
+        _check_arrays(run_dir / "indices.npz", indices)
+        _check_arrays(run_dir / "masks.npz", masks)
+        if stats is not None:
+            _check_arrays(run_dir / "normalization.npz", stats)
 
-    # 2. 创建独立实验目录，避免覆盖历史结果
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-    run_dir = (
-        cfg.result_dir
-        / cfg.dataset_name
-        / f"{timestamp}_seed{cfg.seed}_{uuid4().hex[:8]}"
-    )
-
-    run_dir.mkdir(parents=True, exist_ok=False)
-
-    # 保存实验配置、样本划分与缺失掩码
-    save_json(run_dir / "config.json", asdict(cfg))
-
-    np.savez_compressed(
-        run_dir / "indices.npz", **indices
-    )
-
-    np.savez_compressed(
-        run_dir / "masks.npz", **masks
-    )
-
-    # 3. 创建训练数据加载器
-    train_loader = DataLoader(
-        datasets["train"],
-        batch_size=cfg.batch_size,
-        shuffle=True,
-        drop_last=False,
-        num_workers=0,
-        generator=torch.Generator().manual_seed(cfg.seed)
-    )
-
-    # 类别原型刷新使用独立的训练集加载器
-    prototype_loader = DataLoader(
-        datasets["train"],
-        batch_size=cfg.batch_size,
-        shuffle=False,
-        num_workers=0,
-        generator=torch.Generator().manual_seed(cfg.seed + 101)
-    )
-
-    # 验证集不参与训练
-    val_loader = DataLoader(
-        datasets["val"],
-        batch_size=cfg.batch_size,
-        shuffle=False,
-        num_workers=0,
-        generator=torch.Generator().manual_seed(cfg.seed + 102)
-    )
-
-    # 4. 初始化模型和优化器
+    generators = {k: torch.Generator().manual_seed(seeds["train"] + offset)
+                  for k, offset in (("train", 0), ("prototype", 101), ("val", 102))}
+    common = {"num_workers": cfg.num_workers, "pin_memory": cfg.pin_memory and device.type == "cuda"}
+    if cfg.balanced_batches:
+        sampler = BalancedBatchSampler(datasets["train"].label_mask, cfg.batch_size, generators["train"])
+        train_loader = DataLoader(datasets["train"], batch_sampler=sampler, generator=generators["train"], **common)
+    else:
+        train_loader = DataLoader(datasets["train"], batch_size=cfg.batch_size, shuffle=True,
+                                  generator=generators["train"], **common)
+    # 原型依然只使用真实标签；legacy 保留原批次划分
+    proto_data = datasets["train"]
+    if cfg.balanced_batches:
+        proto_data = Subset(proto_data, torch.where(proto_data.label_mask)[0].tolist())
+    prototype_loader = DataLoader(proto_data, batch_size=cfg.batch_size, shuffle=False,
+                                  generator=generators["prototype"], **common)
+    val_loader = DataLoader(datasets["val"], batch_size=cfg.batch_size, shuffle=False,
+                            generator=generators["val"], **common)
     model = ERCL(cfg).to(device)
-
-    optimizer = torch.optim.Adam(
-        model.parameters(),
-        lr=cfg.learning_rate,
-        weight_decay=cfg.weight_decay
-    )
-
-    num_params = sum(
-        p.numel() for p in model.parameters()
-        if p.requires_grad
-    )
-
-    print(f"设备: {device}")
-    print(f"数据集: {cfg.dataset_name}")
-    print(f"视图数量: {cfg.num_views}")
-    print(f"类别数量: {cfg.num_classes}")
-    print(f"模型参数量: {num_params:,}")
+    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+    num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"设备: {device} | 数据集: {cfg.dataset_name} | 视图: {cfg.num_views} | 参数: {num_params:,}")
     print(f"实验目录: {run_dir}")
-
-    best_acc = -float("inf")
-    best_epoch = 0
-    no_improve = 0
-
+    best_acc, best_epoch, no_improve, start = -float("inf"), 0, 0, 1
+    if resume_dir is not None:
+        # 只加载本项目自己生成的可信检查点；禁止加载不明来源的 pickle。
+        last = torch.load(run_dir / "latest_model.pth", map_location=device, weights_only=False)
+        logs = [json.loads(line) for line in (run_dir / "train_log.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        if not logs or len(logs) != last["epoch"] or logs[-1]["epoch"] != last["epoch"]:
+            raise RuntimeError("日志与断点不一致，请先保留现场检查，未自动覆盖")
+        best = torch.load(run_dir / "best_model.pth", map_location="cpu", weights_only=True)
+        if best["epoch"] != last["best_epoch"]:
+            raise RuntimeError("最佳权重与断点不一致")
+        model.load_state_dict(last["model_state_dict"])
+        optimizer.load_state_dict(last["optimizer_state_dict"])
+        best_acc, best_epoch, no_improve = last["best_val_acc"], last["best_epoch"], last["no_improve"]
+        start = last["epoch"] + 1
+        _restore_rng(last["rng"], generators)
+        if start > cfg.max_epochs or (no_improve >= cfg.patience and start - 1 >= cfg.warmup_epochs + cfg.min_semi_epochs):
+            raise ValueError("实验已结束，不需要恢复")
     try:
-        # 5. 开始 Epoch 循环
-        for epoch in range(1, cfg.max_epochs + 1):
-
-            train_result = train_one_epoch(
-                model,
-                train_loader,
-                prototype_loader,
-                optimizer,
-                cfg,
-                device,
-                epoch
-            )
-
-            # 只使用验证集评估
-            val_result = evaluate(
-                model,
-                val_loader,
-                device
-            )
-
+        for epoch in range(start, cfg.max_epochs + 1):
+            train_result = train_one_epoch(model, train_loader, prototype_loader, optimizer,
+                                           cfg, device, epoch, truth)
+            val_result = evaluate(model, val_loader, device)
             val_acc = val_result["acc"]
-
-            improved = val_acc > best_acc
-
-            # 6. 保存验证 ACC 最佳的模型
-            if improved:
-
-                best_acc = val_acc
-                best_epoch = epoch
-                no_improve = 0
-
-                checkpoint = {
-                    "epoch": epoch,
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "val_acc": val_acc
-                }
-
-                # 先写临时文件，再替换正式权重
-                temp_path = run_dir / "best_model.tmp"
-
-                torch.save(checkpoint, temp_path)
-
-                temp_path.replace(run_dir / "best_model.pth")
-
+            if val_acc > best_acc:
+                best_acc, best_epoch, no_improve = val_acc, epoch, 0
+                _save_checkpoint(run_dir / "best_model.pth", {
+                    "epoch": epoch, "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(), "val_acc": val_acc})
             elif epoch > cfg.warmup_epochs:
-
-                # 预热期间不触发早停
                 no_improve += 1
-
-            # 7. 保存当前轮日志
-            log = {
-                "epoch": epoch,
-                "phase": (
-                    "warmup"
-                    if epoch <= cfg.warmup_epochs
-                    else "semi_supervised"
-                ),
-                "train": train_result,
-                "val": val_result,
-                "best_val_acc": best_acc,
-                "best_epoch": best_epoch,
-                "no_improve": no_improve
-            }
-
-            with open(
-                run_dir / "train_log.jsonl",
-                "a",
-                encoding="utf-8"
-            ) as f:
-                f.write(
-                    json.dumps(log, ensure_ascii=False) + "\n"
-                )
-
-            print(
-                f"Epoch {epoch:03d} | "
-                f"Loss {train_result['total']:.4f} | "
-                f"Val ACC {val_acc * 100:.2f}% | "
-                f"Best {best_acc * 100:.2f}% | "
-                f"Pseudo {train_result['num_pseudo']} | "
-                f"Coverage "
-                f"{train_result['pseudo_coverage'] * 100:.2f}%"
-            )
-
-            # 8. 早停
-            if no_improve >= cfg.patience:
+            log = {"epoch": epoch, "phase": "warmup" if epoch <= cfg.warmup_epochs else "semi_supervised",
+                   "train": train_result, "val": val_result, "best_val_acc": best_acc,
+                   "best_epoch": best_epoch, "no_improve": no_improve}
+            with (run_dir / "train_log.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(log, ensure_ascii=False, allow_nan=False) + "\n")
+            if cfg.save_last:
+                _save_checkpoint(run_dir / "latest_model.pth", {
+                    "epoch": epoch, "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(), "best_val_acc": best_acc,
+                    "best_epoch": best_epoch, "no_improve": no_improve, "rng": _rng_state(generators)})
+            print(f"Epoch {epoch:03d} | Loss {train_result['total']:.4f} | Val ACC {val_acc*100:.2f}% | "
+                  f"Best {best_acc*100:.2f}% | Pseudo {train_result['num_pseudo']} | "
+                  f"Coverage {train_result['pseudo_coverage']*100:.2f}%")
+            if epoch > cfg.warmup_epochs and epoch >= cfg.warmup_epochs + cfg.min_semi_epochs and no_improve >= cfg.patience:
                 print(f"早停触发，结束于第 {epoch} 轮")
                 break
-
-        # 9. 保存实验总结
-        summary = {
-            "status": "completed",
-            "seed": cfg.seed,
-            "best_epoch": best_epoch,
-            "best_val_acc": best_acc,
-            "finished_epoch": epoch,
-            "num_parameters": num_params
-        }
-
+        summary = {"status": "completed", "seed": cfg.seed, "seeds": seeds,
+                   "best_epoch": best_epoch, "best_val_acc": best_acc,
+                   "finished_epoch": epoch, "num_parameters": num_params, "run_dir": str(run_dir)}
         save_json(run_dir / "summary.json", summary)
-
-    except Exception:
-
-        # 保留异常信息，方便后续排查
-        (run_dir / "failure.txt").write_text(
-            traceback.format_exc(),
-            encoding="utf-8"
-        )
-
+    except (Exception, KeyboardInterrupt):
+        (run_dir / "failure.txt").write_text(traceback.format_exc(), encoding="utf-8")
         raise
-
-    print(f"最佳验证 ACC: {best_acc * 100:.2f}%")
-    print(f"最佳轮次: {best_epoch}")
-
+    print(f"最佳验证 ACC: {best_acc*100:.2f}% | 最佳轮次: {best_epoch}")
     return summary
 
 
-if __name__ == "__main__":
+def add_config_arguments(parser):
+    parser.add_argument("--profile", choices=["optimized", "legacy"], default=None)
+    parser.add_argument("--dataset", dest="dataset_name")
+    parser.add_argument("--data-path", type=Path)
+    parser.add_argument("--result-dir", type=Path)
+    parser.add_argument("--per", dest="view_missing_rate", type=float, help="不完整样本占比，例如 0.5")
+    for name in ("seed", "split_seed", "mask_seed", "label_seed", "train_seed",
+                 "batch_size", "max_epochs", "warmup_epochs", "patience", "min_semi_epochs",
+                 "missing_views_per_sample", "num_workers"):
+        parser.add_argument("--"+name.replace("_", "-"), type=int)
+    for name in ("learning_rate", "label_missing_rate", "delta", "rho", "tau_p", "grad_clip_norm"):
+        parser.add_argument("--"+name.replace("_", "-"), type=float)
+    for name, choices in (("normalization", ["none","standard","l2"]), ("mask_policy", ["nested","legacy"]),
+                          ("label_policy", ["fixed","legacy"]), ("feature_layout", ["auto","samples_first","features_first"]),
+                          ("decoder_activation", ["none","leaky_relu"])):
+        parser.add_argument("--"+name.replace("_", "-"), choices=choices)
+    for name in ("vectorized_pairs", "balanced_batches", "save_last", "strict_deterministic", "pin_memory"):
+        parser.add_argument("--"+name.replace("_", "-"), action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--feature-key")
+    parser.add_argument("--label-key")
+    parser.add_argument("--confirm-train", action="store_true")
+    parser.add_argument("--diagnostic-truth", action=argparse.BooleanOptionalAction, default=None, help="仅记录训练集隐藏标签上的伪标签准确率")
 
+
+def config_from_args(args):
+    fields = Config.__dataclass_fields__
+    overrides = {k:v for k,v in vars(args).items() if k in fields and v is not None}
+    if overrides.get("dataset_name", "CUB").upper() != "CUB" and "data_path" not in overrides:
+        raise ValueError("非 CUB 数据集必须显式指定 --data-path")
+    return make_config(args.profile or "optimized", **overrides)
+
+
+def prepare_data(experiment_cfg):
+    _, reader = get_dataset(experiment_cfg.dataset_name)
+    views, labels = reader(experiment_cfg)
+    experiment_cfg = infer_config(experiment_cfg, views, labels)
+    def builder(c):
+        return build_from_arrays(c, views, labels)
+    return experiment_cfg, builder, labels
+
+
+def main():
     parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=cfg.seed
-    )
-
-    parser.add_argument(
-        "--confirm-train",
-        action="store_true"
-    )
-
+    add_config_arguments(parser)
+    parser.add_argument("--resume", type=Path)
     args = parser.parse_args()
-
-    # 防止误启动尚未确认的训练
     if not args.confirm_train:
-        parser.error("请在确认实验配置后再启动训练")
+        parser.error("请在确认实验配置后添加 --confirm-train")
+    if args.resume:
+        if args.profile is not None or any(k in Config.__dataclass_fields__ and v is not None for k,v in vars(args).items()):
+            parser.error("--resume 自动读取原配置，请不要同时覆盖配置")
+        values = json.loads((args.resume / "config.json").read_text(encoding="utf-8"))
+        for k in ("data_path", "result_dir"):
+            values[k] = Path(values[k])
+        values["input_dims"] = tuple(values["input_dims"])
+        if values["logvar_bounds"] is not None:
+            values["logvar_bounds"] = tuple(values["logvar_bounds"])
+        experiment_cfg = Config(**values)
+        if args.diagnostic_truth is None:
+            args.diagnostic_truth = json.loads((args.resume / "runtime.json").read_text(encoding="utf-8"))["diagnostic_truth"]
+    else:
+        experiment_cfg = config_from_args(args)
+    experiment_cfg, builder, labels = prepare_data(experiment_cfg)
+    run_training(experiment_cfg, builder, labels if args.diagnostic_truth else None, args.resume)
 
-    experiment_cfg = replace(cfg, seed=args.seed)
 
-    # 数据集注册表，方便后续接入其他数据集
-    dataset_builders = {
-        "CUB": build_cub_datasets
-    }
-
-    if experiment_cfg.dataset_name not in dataset_builders:
-        raise ValueError("当前数据集尚未注册")
-
-    builder = dataset_builders[experiment_cfg.dataset_name]
-
-    run_training(experiment_cfg, builder)    
+if __name__ == "__main__":
+    main()

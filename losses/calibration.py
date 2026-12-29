@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 
 
-def cvec_loss(model, outputs, labels,
+def _legacy_cvec_loss(model, outputs, labels,
               label_mask, view_mask, eta, gamma):
     """反事实视图缺失证据校准损失。"""
 
@@ -134,3 +134,39 @@ def cvec_loss(model, outputs, labels,
         "negative_count": negative_count,
         "satisfied_count": satisfied_count
     }
+
+def cvec_loss(model, outputs, labels, label_mask, view_mask, eta, gamma,
+              vectorized=True):
+    """逐一遮蔽各可见视图：批量处理原有比较对，不改变目标、排序或梯度。"""
+    if not vectorized:
+        return _legacy_cvec_loss(model, outputs, labels, label_mask,
+                                 view_mask, eta, gamma)
+    if eta is None or eta < 0 or gamma is None or not 0 < gamma < 1:
+        raise ValueError("CVEC 阈值或排序间隔非法")
+    stats = outputs["stats"]
+    ev = outputs["evidence"]
+    mu = stats["mu"]
+    eligible = label_mask.bool() & (view_mask.sum(1) >= 2)
+    rows, removed = (view_mask & eligible.unsqueeze(1)).nonzero(as_tuple=True)
+    n = rows.numel()
+    empty = {"loss": mu.new_zeros(()), "candidate_count": n, "valid_count": 0,
+             "positive_count": 0, "negative_count": 0, "satisfied_count": 0}
+    if n == 0:
+        return empty
+    masks = view_mask[rows].clone()
+    masks[torch.arange(n, device=rows.device), removed] = False
+    masked = model.predict_from_stats(mu[rows], stats["logvar"][rows], masks)["evidence"]
+    y = F.one_hot(labels[rows], num_classes=ev["pi"].shape[1]).to(mu.dtype)
+    # 原始与遮蔽方向仅用作停止梯度的质量监督
+    delta = ((masked["pi"] - y).square().sum(1) -
+             (ev["pi"][rows] - y).square().sum(1)).detach()
+    active = delta.abs() > eta
+    d = delta[active]
+    if d.numel() == 0:
+        return empty
+    gap = d.sign() * (masked["u"].squeeze(1)[active] -
+                      ev["u"].squeeze(1)[rows][active])
+    return {"loss": F.relu(gamma - gap).mean(), "candidate_count": n,
+            "valid_count": d.numel(), "positive_count": int((d > 0).sum().item()),
+            "negative_count": int((d < 0).sum().item()),
+            "satisfied_count": int((gap.detach() >= gamma).sum().item())}

@@ -5,20 +5,18 @@ class ViewDecoder(nn.Module):
     """单个目标视图的解码器。"""
 
     def __init__(self, latent_dim, hidden_dim,
-                 output_dim, dropout):
+                 output_dim, dropout, activation="leaky_relu"):
 
         super().__init__()
 
-        self.network = nn.Sequential(
-
-            # 潜在空间映射到隐藏层
-            nn.Linear(latent_dim, hidden_dim),
-
-            nn.Dropout(dropout),
-
-            # 恢复目标视图的原始维度
-            nn.Linear(hidden_dim, output_dim)
-        )
+        layers = [nn.Linear(latent_dim, hidden_dim)]
+        if activation == "leaky_relu":
+            layers.append(nn.LeakyReLU())
+        elif activation != "none":
+            raise ValueError(f"未知解码器激活函数: {activation}")
+        # legacy 保持原版层索引与权重兼容
+        layers.extend([nn.Dropout(dropout), nn.Linear(hidden_dim, output_dim)])
+        self.network = nn.Sequential(*layers)
 
     def forward(self, z):
 
@@ -29,7 +27,7 @@ class MultiViewDecoder(nn.Module):
     """多个视图专属解码器。"""
 
     def __init__(self, input_dims, hidden_dim,
-                 latent_dim, dropout):
+                 latent_dim, dropout, activation="leaky_relu"):
 
         super().__init__()
 
@@ -39,7 +37,8 @@ class MultiViewDecoder(nn.Module):
                 latent_dim,
                 hidden_dim,
                 output_dim,
-                dropout
+                dropout,
+                activation
             )
             for output_dim in input_dims
         ])
