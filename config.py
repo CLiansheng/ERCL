@@ -38,6 +38,10 @@ class Config:
     encoder_activation: str = "gelu"
     output_dropout: float = 0.0
     decoder_activation: str = "leaky_relu"
+    decoder_dropout: Optional[float] = None
+    decoder_layer_norm: bool = False
+    decoder_hidden_dim: Optional[int] = None
+    decoder_depth: int = 1
     logvar_bounds: Optional[Tuple[float, float]] = (-10.0, 10.0)
     vectorized_pairs: bool = True
 
@@ -68,6 +72,10 @@ class Config:
     lambda4: float = 0.5
     lambda5: float = 0.5
     lambda6: float = 0.1
+    sac_negative_policy: str = "legacy"
+    sac_metric: str = "cosine"
+    sac_soft_negatives: bool = False
+    sac_semantic_positives: bool = False
     tau_z: float = 0.5
     eta: float = 0.02
     gamma: float = 0.1

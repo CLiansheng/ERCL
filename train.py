@@ -178,13 +178,34 @@ def train_one_epoch(
         )
 
         # 7. 基础表征学习损失
+        sac_prob = None
+        sac_conf = None
+
+        if semi_supervised and getattr(cfg, "sac_soft_negatives", False):
+            with torch.no_grad():
+                sac_prob = evidence["p"].detach().clone()
+                sac_conf = (1.0 - evidence["u"].detach()).reshape(-1)
+                sac_conf = sac_conf.clamp(0, 1)
+
+                # 真实标签样本使用真实类别及完整可信度
+                labeled = label_mask.bool()
+                sac_prob[labeled] = torch.nn.functional.one_hot(
+                    labels[labeled].long(),
+                    num_classes=cfg.num_classes
+                ).to(sac_prob)
+
+                sac_conf[labeled] = 1.0
+
         rep = representation_loss(
             views,
             view_mask,
             stats,
             model.decoder,
             known_class,
-            cfg
+            cfg,
+            semi_supervised=semi_supervised,
+            class_prob=sac_prob,
+            class_conf=sac_conf
         )
 
         # 8. 汇总全部损失
@@ -649,6 +670,7 @@ def run_training(cfg, dataset_builder, diagnostic_labels=None, resume_dir=None):
 
 
 def add_config_arguments(parser):
+    parser.add_argument("--output-dropout", type=float)
     parser.add_argument("--profile", choices=["optimized", "legacy"], default=None)
     parser.add_argument("--dataset", dest="dataset_name")
     parser.add_argument("--data-path", type=Path)

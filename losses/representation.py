@@ -78,7 +78,11 @@ def gaussian_kl_loss(
     # 按有效视图数量取平均
     return kl.sum() / (count + eps)
 
-def sac_loss(z, view_mask, known_class, tau_z=0.5):
+def sac_loss(z, view_mask, known_class, tau_z=0.5,
+             known_negatives_only=False,
+             metric="cosine", mu=None, logvar=None,
+             class_prob=None, class_conf=None,
+             semantic_positives=False):
     """语义感知的多视图实例对比损失。"""
 
     if tau_z <= 0:
@@ -90,12 +94,25 @@ def sac_loss(z, view_mask, known_class, tau_z=0.5):
     )
 
     # 提取所有可见视图的潜在特征
-    features = z[view_mask]
+    if metric == "cosine":
+        # 原版：采样潜在向量的余弦相似度
+        features = F.normalize(
+            z[view_mask], p=2, dim=-1
+        )
 
-    # 对潜在特征进行 L2 归一化
-    features = F.normalize(
-        features, p=2, dim=-1
-    )
+    elif metric in ("wasserstein", "bhattacharyya"):
+        # S5：对角高斯分布参数
+        if mu is None or logvar is None:
+            raise ValueError("Wasserstein SAC 需要 mu 和 logvar")
+
+        valid_mu = mu[view_mask]
+        valid_std = torch.exp(0.5 * logvar[view_mask])
+
+        # 对角高斯分布的 W2 距离等价于联合参数的欧氏距离
+        features = torch.cat([valid_mu, valid_std], dim=-1)
+
+    else:
+        raise ValueError(f"未知 SAC 度量: {metric}")
 
     n = features.shape[0]
 
@@ -106,7 +123,35 @@ def sac_loss(z, view_mask, known_class, tau_z=0.5):
     classes = known_class.detach()[sample_indices]
 
     # 计算相似度矩阵
-    logits = features @ features.T / tau_z
+    if metric == "cosine":
+        logits = features @ features.T / tau_z
+    else:
+        # 按潜在维度归一化的 Wasserstein 距离平方
+        if metric == "wasserstein":
+            distance = torch.cdist(features, features, p=2).square()
+            distance = distance / mu.shape[-1]
+        else:
+            # 对角高斯分布的 Bhattacharyya 距离
+            m = mu[view_mask]
+            lv = logvar[view_mask]
+            v = lv.exp()
+
+            avg_v = (v[:, None, :] + v[None, :, :]) * 0.5
+
+            mean_term = 0.125 * (
+                (m[:, None, :] - m[None, :, :]).square()
+                / avg_v
+            ).mean(dim=-1)
+
+            cov_term = 0.5 * (
+                avg_v.log()
+                - 0.5 * (lv[:, None, :] + lv[None, :, :])
+            ).mean(dim=-1)
+
+            distance = (mean_term + cov_term).clamp_min(0)
+
+        # 距离越小，相似度得分越大
+        logits = -distance / tau_z
 
     # 判断是否来自同一个样本
     same_sample = (
@@ -130,9 +175,22 @@ def sac_loss(z, view_mask, known_class, tau_z=0.5):
     )
 
     # 排除已知同类的不同样本
+    both_known = (
+        (classes[:, None] >= 0)
+        & (classes[None, :] >= 0)
+    )
+    # 默认使用原版负样本策略
     negative_mask = ~same_sample & ~same_class
 
+    # 仅保留双方类别已知的异类样本对
+    if known_negatives_only:
+        negative_mask = negative_mask & both_known
+
     # 正样本与有效负样本共同参与计算
+    # 可靠同类的不同实例也可成为正样本
+    if semantic_positives:
+        positive_mask = positive_mask | (~same_sample & same_class)
+
     candidate_mask = positive_mask | negative_mask
 
     # 只保留至少拥有一个正样本的锚点
@@ -147,9 +205,39 @@ def sac_loss(z, view_mask, known_class, tau_z=0.5):
     positive_mask = positive_mask[valid_anchor]
     candidate_mask = candidate_mask[valid_anchor]
 
+    # S4：仅对包含未知类别的负样本对进行软加权
+    denominator_logits = logits
+
+    if class_prob is not None and class_conf is not None:
+        prob = class_prob.detach()[sample_indices]
+        conf = class_conf.detach()[sample_indices].reshape(-1)
+
+        # 同类概率与双方可信度
+        same_prob = (prob @ prob.T).clamp(0, 1)
+        pair_conf = conf[:, None] * conf[None, :]
+
+        # 越可能属于同类，负样本权重越小
+        soft_weight = 1.0 - pair_conf * same_prob
+
+        unknown_pair = (
+            (classes[:, None] < 0)
+            | (classes[None, :] < 0)
+        )
+
+        weight = torch.where(
+            negative_mask & unknown_pair,
+            soft_weight,
+            torch.ones_like(soft_weight)
+        )
+
+        # 分母中的 exp(logit) 乘以权重
+        denominator_logits = (
+            logits + weight[valid_anchor].clamp_min(1e-8).log()
+        )
+
     # 对有效候选计算对数分母
     log_denominator = torch.logsumexp(
-        logits.masked_fill(
+        denominator_logits.masked_fill(
             ~candidate_mask, float("-inf")
         ),
         dim=1
@@ -177,7 +265,10 @@ def representation_loss(
     stats,
     decoder,
     known_class,
-    cfg
+    cfg,
+    semi_supervised=False,
+    class_prob=None,
+    class_conf=None
 ):
     """计算基础表征学习的总损失。"""
 
@@ -197,11 +288,32 @@ def representation_loss(
         cfg.eps
     )
 
+    # 根据配置及训练阶段选择负样本策略
+    policy = getattr(cfg, "sac_negative_policy", "legacy")
+
+    if policy not in ("legacy", "known_only", "staged"):
+        raise ValueError(f"未知 SAC 策略: {policy}")
+
+    known_only = (
+        policy == "known_only"
+        or (policy == "staged" and semi_supervised)
+    )
+
     sac, sac_stats = sac_loss(
         stats["z"],
         view_mask,
         known_class,
-        cfg.tau_z
+        cfg.tau_z,
+        known_negatives_only=known_only,
+        metric=getattr(cfg, "sac_metric", "cosine"),
+        mu=stats["mu"],
+        logvar=stats["logvar"],
+        class_prob=class_prob,
+        class_conf=class_conf,
+        semantic_positives=(
+            semi_supervised
+            and getattr(cfg, "sac_semantic_positives", False)
+        )
     )
 
     # 四项损失加权求和

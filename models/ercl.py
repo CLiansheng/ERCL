@@ -32,10 +32,12 @@ class ERCL(nn.Module):
         # 多视图专属解码器
         self.decoder = MultiViewDecoder(
             input_dims=cfg.input_dims,
-            hidden_dim=cfg.hidden_dim,
+            hidden_dim=cfg.decoder_hidden_dim if cfg.decoder_hidden_dim is not None else cfg.hidden_dim,
             latent_dim=cfg.latent_dim,
-            dropout=cfg.dropout,
-            activation=cfg.decoder_activation
+            dropout=cfg.dropout if cfg.decoder_dropout is None else cfg.decoder_dropout,
+            activation=cfg.decoder_activation,
+            layer_norm=cfg.decoder_layer_norm,
+            depth=cfg.decoder_depth
         )
 
         # RAPF 自适应概率融合
