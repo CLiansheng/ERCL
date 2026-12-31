@@ -40,15 +40,66 @@ def aggregate(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_config_arguments(parser)
+    parser.add_argument("--reference-config", type=Path)
+    parser.add_argument("--encoder-depth", type=int)
+    parser.add_argument("--encoder-hidden-dim", type=int)
+    parser.add_argument("--encoder-activation",
+                        choices=["leaky_relu", "relu", "gelu", "silu"])
+    parser.add_argument("--encoder-dropout", type=float)
     parser.add_argument("--seeds", nargs="+", type=int)
     parser.add_argument("--pers", nargs="+", type=float)
     parser.add_argument("--keep-details", action="store_true", help="保留每轮日志、掩码、权重与断点")
     args = parser.parse_args()
+
+    # 仅跳过明确标记为重复的实验方案
+    if args.confirm_train and args.result_dir is not None:
+        marker = Path(args.result_dir) / ".skip_duplicate_scheme"
+
+        if marker.is_file():
+            print("[SKIP] 重复实验方案:", args.result_dir, flush=True)
+            return
     if not args.confirm_train:
         parser.error("请添加 --confirm-train")
     if args.pers is not None and args.view_missing_rate is not None:
         parser.error("--pers 与 --per 不能同时使用")
-    config = config_from_args(args)
+    if args.reference_config:
+        from config import Config
+
+        ref = json.loads(args.reference_config.read_text(encoding="utf-8"))
+        raw = dict(ref["base_config"])
+        raw["data_path"] = Path(raw["data_path"])
+        raw["result_dir"] = Path(raw["result_dir"])
+        raw["input_dims"] = tuple(raw["input_dims"])
+
+        if raw["logvar_bounds"] is not None:
+            raw["logvar_bounds"] = tuple(raw["logvar_bounds"])
+
+        if not args.result_dir or not args.encoder_depth or not args.encoder_hidden_dim:
+            parser.error("请指定结果目录、Encoder 深度和宽度")
+
+        raw.setdefault("encoder_activation", "leaky_relu")
+        raw.setdefault("encoder_dropout", None)
+        config = Config(**raw)
+        config = replace(
+            config,
+            result_dir=args.result_dir,
+            encoder_depth=args.encoder_depth,
+            encoder_hidden_dim=args.encoder_hidden_dim
+        )
+    else:
+        config = config_from_args(args)
+    encoder_overrides = {
+        name: getattr(args, name)
+        for name in (
+            "encoder_depth",
+            "encoder_hidden_dim",
+            "encoder_activation",
+            "encoder_dropout",
+        )
+        if getattr(args, name) is not None
+    }
+    config = replace(config, **encoder_overrides)
+
     config, builder, labels = prepare_data(config)
     seeds = args.seeds if args.seeds is not None else [config.seed]
     pers = args.pers if args.pers is not None else (

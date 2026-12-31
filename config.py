@@ -30,8 +30,12 @@ class Config:
 
     # 网络：保留 VAE、RAPF、DDEL、CVEC、EPRC、SAC 公式
     hidden_dim: int = 256
+    encoder_depth: int = 1
+    encoder_hidden_dim: Optional[int] = None
     latent_dim: int = 128
     dropout: float = 0.2
+    encoder_dropout: Optional[float] = 0.0
+    encoder_activation: str = "gelu"
     output_dropout: float = 0.0
     decoder_activation: str = "leaky_relu"
     logvar_bounds: Optional[Tuple[float, float]] = (-10.0, 10.0)
@@ -94,6 +98,7 @@ def make_config(profile="optimized", **overrides):
         base = replace(
             base, normalization="none", mask_policy="legacy",
             label_policy="legacy", output_dropout=base.dropout,
+            encoder_activation="leaky_relu", encoder_dropout=None,
             decoder_activation="none", logvar_bounds=None,
             balanced_batches=False, grad_clip_norm=None,
             vectorized_pairs=False, min_semi_epochs=0,

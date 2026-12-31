@@ -2,23 +2,46 @@ import torch
 import torch.nn as nn
 
 
+def make_activation(name):
+    """根据配置创建 Encoder 激活函数。"""
+    activations = {
+        "leaky_relu": nn.LeakyReLU,
+        "relu": nn.ReLU,
+        "gelu": nn.GELU,
+        "silu": nn.SiLU,
+    }
+
+    if name not in activations:
+        raise ValueError(f"未知 Encoder 激活函数: {name}")
+
+    return activations[name]()
+
+
 class VariationalEncoder(nn.Module):
     """单个视图的变分编码器。"""
 
     def __init__(self, input_dim, hidden_dim,
-                 latent_dim, dropout, output_dropout=0.0, logvar_bounds=(-10.0, 10.0)):
+                 latent_dim, dropout, output_dropout=0.0, logvar_bounds=(-10.0, 10.0), depth=1,
+                 activation="leaky_relu"):
 
         super().__init__()
 
         self.logvar_bounds = logvar_bounds
 
         # 特征映射网络
-        self.backbone = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.LeakyReLU(),
-            nn.Dropout(dropout)
-        )
+        if depth < 1 or hidden_dim < 1:
+            raise ValueError("Encoder 深度和宽度必须为正整数")
+
+        # 每层保持原有归一化和激活函数
+        layers = []
+        for i in range(depth):
+            layers.extend([
+                nn.Linear(input_dim if i == 0 else hidden_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                make_activation(activation),
+                nn.Dropout(dropout)
+            ])
+        self.backbone = nn.Sequential(*layers)
 
         # 均值预测分支
         self.mu_head = nn.Sequential(
@@ -65,7 +88,8 @@ class MultiViewEncoder(nn.Module):
     """支持任意预定义视图数量的编码器。"""
 
     def __init__(self, input_dims, hidden_dim,
-                 latent_dim, dropout, output_dropout=0.0, logvar_bounds=(-10.0, 10.0)):
+                 latent_dim, dropout, output_dropout=0.0, logvar_bounds=(-10.0, 10.0), depth=1,
+                 activation="leaky_relu"):
 
         super().__init__()
 
@@ -80,7 +104,9 @@ class MultiViewEncoder(nn.Module):
                 latent_dim,
                 dropout,
                 output_dropout,
-                logvar_bounds
+                logvar_bounds,
+                depth=depth,
+                activation=activation
             )
             for input_dim in input_dims
         ])

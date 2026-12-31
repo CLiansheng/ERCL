@@ -20,11 +20,13 @@ class ERCL(nn.Module):
         # 多视图变分编码器
         self.encoder = MultiViewEncoder(
             input_dims=cfg.input_dims,
-            hidden_dim=cfg.hidden_dim,
+            hidden_dim=cfg.encoder_hidden_dim or cfg.hidden_dim,
             latent_dim=cfg.latent_dim,
-            dropout=cfg.dropout,
+            dropout=cfg.dropout if cfg.encoder_dropout is None else cfg.encoder_dropout,
+            activation=cfg.encoder_activation,
             output_dropout=cfg.output_dropout,
-            logvar_bounds=cfg.logvar_bounds
+            logvar_bounds=cfg.logvar_bounds,
+            depth=cfg.encoder_depth
         )
 
         # 多视图专属解码器
