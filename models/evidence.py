@@ -7,34 +7,52 @@ class DDEL(nn.Module):
     """解耦式 Dirichlet 证据分类网络。"""
 
     def __init__(self, latent_dim, num_views,
-                 num_classes, hidden_dim):
+                 num_classes, hidden_dim,
+                 direction_hidden_dim=None,
+                 strength_hidden_dim=None,
+                 direction_depth=1,
+                 strength_depth=1,
+                 activation="leaky_relu",
+                 layer_norm=False, use_disagreement=False):
 
         super().__init__()
 
         self.num_classes = num_classes
         self.num_views = num_views
+        self.use_disagreement = use_disagreement
 
-        # 方向分支：输入融合均值和视图掩码
-        self.direction_head = nn.Sequential(
-            nn.Linear(
-                latent_dim + num_views,
-                hidden_dim
-            ),
-            nn.LeakyReLU(),
-            nn.Linear(hidden_dim, num_classes)
+        # 构建独立分支
+        activations = {
+            "leaky_relu": nn.LeakyReLU,
+            "gelu": nn.GELU,
+        }
+
+        def build_head(input_dim, width, depth, output_dim):
+            layers = []
+            for _ in range(depth):
+                layers.append(nn.Linear(input_dim, width))
+                if layer_norm:
+                    layers.append(nn.LayerNorm(width))
+                layers.append(activations[activation]())
+                input_dim = width
+            layers.append(nn.Linear(input_dim, output_dim))
+            return nn.Sequential(*layers)
+
+        self.direction_head = build_head(
+            latent_dim + num_views,
+            direction_hidden_dim or hidden_dim,
+            direction_depth,
+            num_classes
         )
 
-        # 强度分支：输入均值、对数方差和掩码
-        self.strength_head = nn.Sequential(
-            nn.Linear(
-                latent_dim * 2 + num_views,
-                hidden_dim
-            ),
-            nn.LeakyReLU(),
-            nn.Linear(hidden_dim, 1)
+        self.strength_head = build_head(
+            latent_dim * 2 + num_views + int(use_disagreement),
+            strength_hidden_dim or hidden_dim,
+            strength_depth,
+            1
         )
 
-    def forward(self, mu, logvar, view_mask):
+    def forward(self, mu, logvar, view_mask, disagreement=None):
 
         # 将布尔掩码转换为浮点数
         mask = view_mask.to(dtype=mu.dtype)
@@ -60,6 +78,14 @@ class DDEL(nn.Module):
         strength_input = torch.cat(
             [mu, logvar, mask], dim=-1
         )
+
+        # E8：增加跨视图分歧比例
+        if self.use_disagreement:
+            if disagreement is None or disagreement.shape != (mu.shape[0], 1):
+                raise ValueError("分歧特征形状不正确")
+            strength_input = torch.cat(
+                [strength_input, disagreement], dim=-1
+            )
 
         # 总证据强度：[B,1]
         s = F.softplus(

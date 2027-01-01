@@ -3,7 +3,7 @@ from collections import defaultdict
 
 from losses.representation import representation_loss
 from losses.evidential import evidential_loss
-from losses.calibration import cvec_loss
+from losses.calibration import cvec_loss, pseudo_cvec_loss
 from losses.coupling import (
     select_pseudo_labels,
     coupling_loss,
@@ -67,7 +67,8 @@ def train_one_epoch(
 
     if semi_supervised:
         bank = refresh_prototypes(
-            model, prototype_loader, device
+            model, prototype_loader, device,
+            metric=cfg.eprc_prototype_metric
         )
 
     meters = defaultdict(float)
@@ -106,6 +107,15 @@ def train_one_epoch(
             label_mask
         )
 
+        # E7：仅利用真实标签监督方向分支
+        loss_dir = evi["edl"].new_zeros(())
+
+        if cfg.ddel_direction_ce_weight > 0 and evi["labeled_count"] > 0:
+            valid = label_mask.bool()
+            loss_dir = -evidence["log_pi"][valid].gather(
+                1, labels[valid].long().unsqueeze(1)
+            ).mean()
+
         # 3. 反事实视图缺失证据校准
         cal = cvec_loss(
             model,
@@ -134,7 +144,9 @@ def train_one_epoch(
                 label_mask,
                 sample_ids,
                 bank,
-                cfg.tau_p
+                cfg.tau_p,
+                logvar=fusion["logvar"],
+                metric=cfg.eprc_prototype_metric
             )
 
             pseudo = select_pseudo_labels(
@@ -142,7 +154,10 @@ def train_one_epoch(
                 semantic,
                 label_mask,
                 delta=cfg.delta,
-                rho=cfg.rho
+                rho=cfg.rho,
+                adaptive_fusion=cfg.eprc_adaptive_fusion,
+                js_weight=cfg.eprc_js_weight,
+                eps=cfg.eps
             )
 
             coupling = coupling_loss(
@@ -169,6 +184,22 @@ def train_one_epoch(
                     truth = diagnostic_truth[sample_ids.detach().cpu()].to(device)
                     meters["pseudo_correct"] += (pseudo["pred"][accepted] == truth[accepted]).sum().item()
                     meters["pseudo_checked"] += num_pseudo
+
+        # C3：仅半监督阶段增加伪标签校准
+        pseudo_cal = {
+            "loss": evidence["u"].new_zeros(()),
+            "candidate_count": 0,
+            "valid_count": 0,
+            "satisfied_count": 0,
+        }
+
+        if cfg.cvec_use_pseudo and pseudo is not None:
+            pseudo_cal = pseudo_cvec_loss(
+                model, outputs, pseudo,
+                label_mask, view_mask,
+                eta=cfg.eta,
+                gamma=cfg.gamma
+            )
 
         # 6. 为 SAC 构建已知类别关系
         known_class = build_known_classes(
@@ -214,7 +245,8 @@ def train_one_epoch(
         loss_evi = (
             evi["edl"]
             + cfg.lambda3 * evi["dkl"]
-            + cfg.lambda4 * cal["loss"]
+            + cfg.lambda4 * (cal["loss"] + pseudo_cal["loss"])
+            + cfg.ddel_direction_ce_weight * loss_dir
         )
 
         loss_coupling = (
@@ -232,8 +264,10 @@ def train_one_epoch(
             "sac": rep["sac"],
             "gaussian_kl": rep["gaussian_kl"],
             "edl": evi["edl"],
+            "dir_ce": loss_dir,
             "dkl": evi["dkl"],
             "cvec": cal["loss"],
+            "cvec_pseudo": pseudo_cal["loss"],
             "pseudo": loss_pseudo,
             "sem": loss_sem
         }
@@ -263,6 +297,8 @@ def train_one_epoch(
             "cross": rep["cross_count"], "sac": rep["num_anchors"],
             "gaussian_kl": view_mask.sum().item(), "edl": evi["labeled_count"],
             "dkl": evi["labeled_count"], "cvec": cal["valid_count"],
+            "dir_ce": evi["labeled_count"],
+            "cvec_pseudo": pseudo_cal["valid_count"],
             "pseudo": pseudo_weight, "sem": sem_weight,
         }
         for name, value in loss_items.items():
@@ -287,6 +323,9 @@ def train_one_epoch(
         meters["cvec_positive"] += cal["positive_count"]
         meters["cvec_negative"] += cal["negative_count"]
         meters["cvec_satisfied"] += cal["satisfied_count"]
+        meters["cvec_pseudo_candidates"] += pseudo_cal["candidate_count"]
+        meters["cvec_pseudo_valid"] += pseudo_cal["valid_count"]
+        meters["cvec_pseudo_satisfied"] += pseudo_cal["satisfied_count"]
 
         # 记录表征学习有效路径
         meters["intra_count"] += rep["intra_count"]
@@ -304,7 +343,7 @@ def train_one_epoch(
         for name in (
             "total", "intra", "cross", "sac",
             "gaussian_kl", "edl", "dkl",
-            "cvec", "pseudo", "sem"
+            "cvec", "cvec_pseudo", "pseudo", "sem", "dir_ce"
         )
     }
 
@@ -315,6 +354,9 @@ def train_one_epoch(
         "cvec_candidates", "cvec_valid",
         "cvec_positive", "cvec_negative",
         "cvec_satisfied", "intra_count",
+        "cvec_pseudo_candidates",
+        "cvec_pseudo_valid",
+        "cvec_pseudo_satisfied",
         "cross_count", "num_anchors"
     ):
         result[name] = int(meters[name])

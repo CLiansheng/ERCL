@@ -170,3 +170,95 @@ def cvec_loss(model, outputs, labels, label_mask, view_mask, eta, gamma,
             "valid_count": d.numel(), "positive_count": int((d > 0).sum().item()),
             "negative_count": int((d < 0).sum().item()),
             "satisfied_count": int((gap.detach() >= gamma).sum().item())}
+
+
+def pseudo_cvec_loss(
+    model, outputs, pseudo, label_mask, view_mask, eta, gamma
+):
+    """可靠软伪标签辅助反事实证据校准。"""
+
+    stats = outputs["stats"]
+    evidence = outputs["evidence"]
+
+    mu = stats["mu"]
+    logvar = stats["logvar"]
+
+    pi_a = evidence["pi"]
+    u_a = evidence["u"].squeeze(-1)
+
+    # 固定软伪标签和可靠性，不向筛选过程传播梯度
+    q = pseudo["q"].detach()
+    reliability = pseudo["r"].detach().reshape(-1)
+
+    view_mask = view_mask.bool()
+
+    eligible = (
+        pseudo["accepted"].bool()
+        & ~label_mask.bool()
+        & (view_mask.sum(dim=1) >= 2)
+    )
+
+    loss_sum = mu.new_zeros(())
+    candidates = 0
+    valid_count = 0
+    satisfied_count = 0
+
+    # 逐一删除可见视图，保持原版 CVEC 机制
+    for v in range(view_mask.shape[1]):
+
+        valid = eligible & view_mask[:, v]
+        count = int(valid.sum().item())
+
+        if count == 0:
+            continue
+
+        candidates += count
+
+        masked_view = view_mask[valid].clone()
+        masked_view[:, v] = False
+
+        masked = model.predict_from_stats(
+            mu[valid], logvar[valid], masked_view
+        )["evidence"]
+
+        pi_b = masked["pi"]
+        u_b = masked["u"].squeeze(-1)
+
+        target = q[valid]
+
+        # 遮蔽前后使用同一个软伪标签目标
+        error_a = (pi_a[valid] - target).square().sum(dim=-1)
+        error_b = (pi_b - target).square().sum(dim=-1)
+
+        delta = (error_b - error_a).detach()
+        active = delta.abs() > eta
+
+        n = int(active.sum().item())
+
+        if n == 0:
+            continue
+
+        gap = delta[active].sign() * (
+            u_b[active] - u_a[valid][active]
+        )
+
+        pair_loss = F.relu(gamma - gap)
+
+        # 使用 EPRC 已有的可靠性进行加权
+        weight = reliability[valid][active]
+
+        loss_sum = loss_sum + (weight * pair_loss).sum()
+
+        valid_count += n
+        satisfied_count += int(
+            (gap.detach() >= gamma).sum().item()
+        )
+
+    loss = loss_sum / max(valid_count, 1)
+
+    return {
+        "loss": loss,
+        "candidate_count": candidates,
+        "valid_count": valid_count,
+        "satisfied_count": satisfied_count,
+    }

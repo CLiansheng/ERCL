@@ -33,6 +33,15 @@ class Config:
     encoder_depth: int = 1
     encoder_hidden_dim: Optional[int] = None
     latent_dim: int = 128
+    ddel_direction_hidden_dim: Optional[int] = None
+    ddel_strength_hidden_dim: Optional[int] = None
+    ddel_direction_depth: int = 1
+    ddel_strength_depth: int = 1
+    ddel_activation: str = "leaky_relu"
+    ddel_layer_norm: bool = False
+    cvec_use_pseudo: bool = False
+    ddel_direction_ce_weight: float = 0.0
+    ddel_disagreement: bool = False
     dropout: float = 0.2
     encoder_dropout: Optional[float] = 0.0
     encoder_activation: str = "gelu"
@@ -42,6 +51,12 @@ class Config:
     decoder_layer_norm: bool = False
     decoder_hidden_dim: Optional[int] = None
     decoder_depth: int = 1
+    rapf_hidden_dim: Optional[int] = None
+    rapf_depth: int = 1
+    rapf_activation: str = "leaky_relu"
+    rapf_layer_norm: bool = False
+    rapf_weight_mode: str = "scalar"
+    rapf_variance_prior: bool = False
     logvar_bounds: Optional[Tuple[float, float]] = (-10.0, 10.0)
     vectorized_pairs: bool = True
 
@@ -79,6 +94,9 @@ class Config:
     tau_z: float = 0.5
     eta: float = 0.02
     gamma: float = 0.1
+    eprc_prototype_metric: str = "cosine"
+    eprc_adaptive_fusion: bool = False
+    eprc_js_weight: bool = False
     tau_p: float = 0.2
     delta: float = 0.05
     rho: float = 0.5

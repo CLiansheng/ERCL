@@ -4,7 +4,8 @@ import torch.nn.functional as F
 
 @torch.no_grad()
 def select_pseudo_labels(
-    evidence, semantic, label_mask, delta, rho
+    evidence, semantic, label_mask, delta, rho,
+    adaptive_fusion=False, js_weight=False, eps=1e-8
 ):
     """双轨一致性与联合可靠性伪标签筛选。"""
 
@@ -58,7 +59,39 @@ def select_pseudo_labels(
     )
 
     # 融合两条轨道的类别分布
-    q = rho * pi + (1 - rho) * h
+    if adaptive_fusion:
+        # 根据双轨评分动态分配融合权重
+        rho_i = pred_b / (pred_b + pred_h).clamp_min(eps)
+        q = rho_i * pi + (1 - rho_i) * h
+    else:
+        q = rho * pi + (1 - rho) * h
+
+    # P3：利用 JS 散度调整监督权重
+    # 原始 r 仍然负责伪标签筛选
+    loss_weight = r
+
+    if js_weight:
+        midpoint = 0.5 * (pi + h)
+
+        log_mid = midpoint.clamp_min(eps).log()
+        log_pi_safe = pi.clamp_min(eps).log()
+        log_h_safe = h.clamp_min(eps).log()
+
+        kl_pi = (
+            pi * (log_pi_safe - log_mid)
+        ).sum(dim=-1, keepdim=True)
+
+        kl_h = (
+            h * (log_h_safe - log_mid)
+        ).sum(dim=-1, keepdim=True)
+
+        js = 0.5 * (kl_pi + kl_h)
+
+        consistency = (
+            1.0 - js / 0.6931471805599453
+        ).clamp(0.0, 1.0)
+
+        loss_weight = r * consistency
 
     # 未通过筛选的样本不保留软目标
     q = q.masked_fill(
@@ -69,6 +102,7 @@ def select_pseudo_labels(
         "accepted": accepted,
         "q": q,
         "r": r,
+        "loss_weight": loss_weight,
         "pred": pred,
         "sem_pred": sem_pred,
         "agreement": agreement
@@ -86,7 +120,7 @@ def pseudo_label_loss(evidence, pseudo, eps=1e-8, return_weight=False):
 
     # 软伪标签与可靠性权重
     q = pseudo["q"][accepted]
-    r = pseudo["r"][accepted].squeeze(1)
+    r = pseudo.get("loss_weight", pseudo["r"])[accepted].squeeze(1)
 
     # 当前方向分支的对数概率
     log_pi = evidence["log_pi"][accepted]
@@ -146,7 +180,7 @@ def semantic_loss(
 
         # 可靠性作为样本权重
         weights[accepted] = (
-            pseudo["r"][accepted].squeeze(1)
+            pseudo.get("loss_weight", pseudo["r"])[accepted].squeeze(1)
         )
 
     # 排除没有有效原型的类别

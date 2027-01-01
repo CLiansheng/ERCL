@@ -44,8 +44,17 @@ class ERCL(nn.Module):
         self.fusion = RAPF(
             num_views=cfg.num_views,
             latent_dim=cfg.latent_dim,
-            hidden_dim=cfg.hidden_dim,
-            eps=cfg.eps
+            hidden_dim=(
+                cfg.rapf_hidden_dim
+                if cfg.rapf_hidden_dim is not None
+                else cfg.hidden_dim
+            ),
+            eps=cfg.eps,
+            depth=cfg.rapf_depth,
+            activation=cfg.rapf_activation,
+            layer_norm=cfg.rapf_layer_norm,
+            weight_mode=cfg.rapf_weight_mode,
+            variance_prior=cfg.rapf_variance_prior
         )
 
         # DDEL 证据分类网络
@@ -53,7 +62,14 @@ class ERCL(nn.Module):
             latent_dim=cfg.latent_dim,
             num_views=cfg.num_views,
             num_classes=cfg.num_classes,
-            hidden_dim=cfg.hidden_dim
+            hidden_dim=cfg.hidden_dim,
+            direction_hidden_dim=cfg.ddel_direction_hidden_dim,
+            strength_hidden_dim=cfg.ddel_strength_hidden_dim,
+            direction_depth=cfg.ddel_direction_depth,
+            strength_depth=cfg.ddel_strength_depth,
+            activation=cfg.ddel_activation,
+            layer_norm=cfg.ddel_layer_norm,
+            use_disagreement=cfg.ddel_disagreement
         )
 
     def encode(self, views, view_mask, sample=None):
@@ -80,10 +96,34 @@ class ERCL(nn.Module):
         )
 
         # DDEL 证据分类
+        disagreement = None
+
+        if self.evidence.use_disagreement:
+            mask = view_mask.bool().unsqueeze(-1)
+            weights = fused["weights"]
+
+            if weights.ndim == 2:
+                weights = weights.unsqueeze(-1)
+
+            difference = (
+                mu - fused["mu"].unsqueeze(1)
+            ).masked_fill(~mask, 0)
+
+            # 各维度的视图间分歧方差
+            between = (
+                weights * difference.square()
+            ).sum(dim=1)
+
+            # 分歧占总方差的比例，再对潜在维度取平均
+            disagreement = (
+                between / (fused["var"] + self.fusion.eps)
+            ).clamp(0, 1).mean(dim=-1, keepdim=True)
+
         evidence = self.evidence(
             fused["mu"],
             fused["logvar"],
-            fused["view_mask"]
+            fused["view_mask"],
+            disagreement=disagreement
         )
 
         return {

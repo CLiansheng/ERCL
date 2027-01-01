@@ -34,11 +34,16 @@ class PrototypeBank:
 
 
 @torch.no_grad()
-def refresh_prototypes(model, loader, device):
+def refresh_prototypes(model, loader, device, metric="cosine"):
     """利用真实标注训练样本刷新类别原型。"""
 
     num_classes = model.num_classes
+    if metric not in ("cosine", "wasserstein"):
+        raise ValueError(f"未知原型度量: {metric}")
+
     latent_dim = model.latent_dim
+    if metric == "wasserstein":
+        latent_dim *= 2
 
     # 保存模型原来的训练状态
     was_training = model.training
@@ -95,6 +100,10 @@ def refresh_prototypes(model, loader, device):
 
             features = fused["mu"]
 
+            if metric == "wasserstein":
+                std = torch.exp(0.5 * fused["logvar"])
+                features = torch.cat([features, std], dim=-1)
+
             # 保存真实标注样本特征
             for i, sample_id in enumerate(sample_ids):
 
@@ -127,7 +136,7 @@ def refresh_prototypes(model, loader, device):
 
 def semantic_predict(
     mu, labels, label_mask,
-    sample_ids, bank, tau_p
+    sample_ids, bank, tau_p, logvar=None, metric="cosine"
 ):
     """根据类别原型计算语义预测概率。"""
 
@@ -139,12 +148,29 @@ def semantic_predict(
     # 取得停止梯度的类别原型
     centers = bank.centers.detach()
 
-    # L2 归一化
-    features = F.normalize(mu, dim=-1)
-    centers = F.normalize(centers, dim=-1)
+    if metric == "cosine":
+        # 原版余弦原型预测
+        features = F.normalize(mu, dim=-1)
+        centers = F.normalize(centers, dim=-1)
+        logits = features @ centers.T / tau_p
 
-    # 计算当前样本与所有类别原型的余弦相似度
-    logits = features @ centers.T / tau_p
+    elif metric == "wasserstein":
+        # 对角高斯分布参数
+        if logvar is None:
+            raise ValueError("高斯原型需要 logvar")
+
+        std = torch.exp(0.5 * logvar)
+        features = torch.cat([mu, std], dim=-1)
+
+        # 与 SAC 一致：按潜在维度归一化的 W2 距离平方
+        distance = (
+            features[:, None, :] - centers[None, :, :]
+        ).square().sum(dim=-1) / mu.shape[-1]
+
+        logits = -distance / tau_p
+
+    else:
+        raise ValueError(f"未知原型度量: {metric}")
 
     logits = logits.clone()
 
@@ -185,11 +211,17 @@ def semantic_predict(
         ) / (count - 1)
 
         # 使用排除自身后的类别原型
-        similarity = F.cosine_similarity(
-            mu[i],
-            loo_center,
-            dim=0
-        )
+        if metric == "wasserstein":
+            similarity = -(
+                features[i] - loo_center
+            ).square().sum() / mu.shape[-1]
+
+        else:
+            similarity = F.cosine_similarity(
+                mu[i],
+                loo_center,
+                dim=0
+            )
 
         logits[i, c] = similarity / tau_p
 
